@@ -3,7 +3,7 @@ name: Clean Docker Compose startup
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, ci/verify-compose-startup]
   workflow_dispatch:
 
 permissions:
