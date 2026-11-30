@@ -1,0 +1,46 @@
+name: Clean Docker Compose startup
+
+on:
+  pull_request:
+  push:
+    branches: [main, ci/verify-compose-startup]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify the one-command startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/proofbefore-compose.log"
+          docker compose config --quiet
+          docker compose up >"$log" 2>&1 &
+          compose_pid=$!
+          cleanup() {
+            cat "$log"
+            docker compose down --volumes
+            wait "$compose_pid" || true
+          }
+          trap cleanup EXIT
+
+          ready=false
+          for attempt in {1..120}; do
+            if curl --fail --silent --max-time 2 http://127.0.0.1:8000/health | jq -e '.status == "ok"' >/dev/null; then
+              ready=true
+              break
+            fi
+            kill -0 "$compose_pid" || exit 1
+            sleep 2
+          done
+          test "$ready" = true
+
+          curl --fail --silent --show-error http://127.0.0.1:8000/api/projects |
+            jq -e 'any(.[]; .demo == 1)' >/dev/null
+          docker compose exec -T app python -m unittest discover -s tests -v
