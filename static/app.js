@@ -584,6 +584,10 @@ function dictate(control) {
     status.textContent = "Enable microphone consent before dictating.";
     return;
   }
+  if (spokenUtterance || performance.now() < microphoneResumeAt) {
+    status.textContent = "Wait for the spoken answer to finish before dictating.";
+    return;
+  }
   if (recognition) {
     if (control.getAttribute("aria-pressed") === "true") {
       control.disabled = true;
@@ -596,7 +600,6 @@ function dictate(control) {
     status.textContent = speechUnavailable;
     return;
   }
-  stopSpeaking();
   const label = control.textContent;
   const words = speechText(input, (base, text) => [base, text].filter(Boolean).join(" "),
     () => input.dispatchEvent(new Event("input", { bubbles: true })));
@@ -667,6 +670,10 @@ function bindCapture(pid) {
       status.textContent = "Confirm participant consent before starting capture.";
       return;
     }
+    if (spokenUtterance || performance.now() < microphoneResumeAt) {
+      status.textContent = "Wait for the spoken answer to finish before starting capture.";
+      return;
+    }
     start.disabled = true;
     stop.disabled = false;
     save.disabled = true;
@@ -717,9 +724,12 @@ function bindCapture(pid) {
 
 let spokenUtterance;
 let playbackDeadline;
+let microphoneResumeAt = 0;
 
 function stopSpeaking(message = "") {
   clearTimeout(playbackDeadline);
+  // The output device can still play buffered audio after synthesis stops.
+  if (spokenUtterance) microphoneResumeAt = performance.now() + 500;
   spokenUtterance = null;
   window.speechSynthesis?.cancel();
   const status = $("#playback-status");
@@ -727,10 +737,12 @@ function stopSpeaking(message = "") {
 }
 
 function speak(text) {
-  if (!window.speechSynthesis || !text) return;
+  const status = $("#playback-status");
+  if (!window.speechSynthesis || !text || !status) return;
   stopRecognition();
   stopSpeaking();
-  const status = $("#playback-status");
+  const dictationStatus = $("#dictation-status");
+  if (dictationStatus) dictationStatus.textContent = "";
   const utterance = new SpeechSynthesisUtterance(text);
   spokenUtterance = utterance;
   utterance.lang = speechLanguage;

@@ -111,6 +111,40 @@ class AppTests(unittest.TestCase):
         self.assertIn("Flour feedback", ask("What changed between the first and second interviews?", second))
         self.assertIn("I can review", ask("What is the capital of Japan?", second))
 
+    def test_coach_acknowledges_concrete_wait_and_asks_about_frequency(self):
+        sample = next(p for p in self.client.get("/api/projects").json if p["demo"])
+        path = f'/api/projects/{sample["id"]}'
+        experience = "Yesterday I had to wait forty-five minutes, but I didn’t call anyone."
+        consequence = "I missed two classes."
+        iid = self.save(path, "Campus interview", (
+            f"Founder: What happened yesterday?\nCustomer: {experience}\n"
+            f"Customer: {consequence}\nCustomer: {consequence}"
+        ))
+        answer = self.client.post(path + "/coach", json={
+            "question": "What did I miss in this interview?", "interview_id": iid,
+        }).json["answer"]
+        self.assertIn("specific wait time and missing class", answer)
+        self.assertIn("How many times did this happen last week?", answer)
+        self.assertEqual(answer.count("?"), 1)
+        self.assertNotIn(consequence, answer)
+        analysis = self.client.get(f"{path}/interviews/{iid}").json
+        evidence = [item["excerpt"] for items in analysis["evidence"].values() for item in items]
+        self.assertIn("Yesterday I had to wait forty-five minutes", evidence)
+        self.assertIn(consequence, evidence)
+
+    def test_coach_keeps_payment_example_short_and_unique(self):
+        path = self.new_project()
+        paid = "I paid $42 for another delivery."
+        iid = self.save(path, "Payment interview", f"Customer: {paid}\nCustomer: {paid}")
+        self.client.post(path + "/assumptions", json={
+            "category": "payment", "statement": "Customers have already paid for delivery.",
+        })
+        response = self.client.post(path + "/coach", json={
+            "question": "What evidence do I have that customers will pay?", "interview_id": iid,
+        })
+        self.assertEqual(response.json["answer"].count(paid), 1)
+        self.assertIn("What made it worth paying?", response.json["answer"])
+
     def test_empty_invalid_and_cross_project_inputs(self):
         self.assertEqual(self.client.post("/api/projects", json={}).status_code, 400)
         self.assertEqual(self.client.post("/api/projects", json=[]).status_code, 400)
@@ -177,6 +211,15 @@ class AnalysisTests(unittest.TestCase):
         past = analyse("Founder: Would you describe what happened last week?\nCustomer: It happened twice.", [assumption])
         self.assertTrue(past["evidence"][1])
         self.assertNotIn("Hypothetical question", {item["category"] for item in past["findings"]})
+
+    def test_waiting_evidence_requires_an_actual_wait(self):
+        assumption = self.assumptions[0]
+        for value in ("I would wait 30 minutes.", "I spent 30 minutes reading.", "I didn’t wait 30 minutes."):
+            with self.subTest(value=value):
+                self.assertEqual(analyse(f"Customer: {value}", [assumption])["evidence"][1], [])
+        actual = "I spent an hour waiting for the bus."
+        self.assertEqual(analyse(f"Customer: {actual}", [assumption])["evidence"][1],
+                         [{"direction": "support", "excerpt": actual}])
 
     def test_aggregation_and_counts(self):
         interviews = [
