@@ -73,3 +73,10 @@ Use a supported browser on localhost with a working microphone and speakers.
 - Start again and revoke consent. Check that capture stops. Deny browser permission and confirm you can still type and save a labelled transcript. Try the manual fallback in a browser without speech recognition.
 - Dictate a coach question, enable **Read answers aloud**, and submit it. Verify that the response references the selected interview. Use **Replay answer** and **Stop speaking**.
 - Start capture and navigate away. Confirm the browser stops using the microphone.
+
+### If speech does not appear on Windows
+
+- Open ProofBefore at `http://127.0.0.1:8000` in current Google Chrome. Agree to microphone use in ProofBefore, then choose **Allow** if Chrome asks for access.
+- If Chrome previously blocked the microphone, click the site controls icon to the left of the address, open **Site settings**, and set **Microphone** to **Allow**. Reload the page. In Windows, open **Settings → Privacy & security → Microphone** and turn on microphone access and access for desktop apps. In **Settings → System → Sound → Input**, select the microphone and verify that the input meter moves when you speak.
+- When Chrome detects speech, provisional words appear directly in the transcript or coach question and may change as recognition finishes. If Chrome reports a speech service or network error, check your internet connection. If you see **Download offline speech**, Chrome can download its own recognition language pack once and then transcribe on your device. You can still edit or type in the same field.
+- In Voice Coach, enable **Read answers aloud** before submitting a question. If automatic playback is blocked, click **Replay answer** directly and confirm that Chrome has an English voice and the correct audio output.
