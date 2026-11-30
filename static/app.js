@@ -4,7 +4,10 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const view = $("#view");
 const picker = $("#project-picker");
 const notice = $("#notice");
-const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const Recognition = window.isSecureContext && (window.SpeechRecognition || window.webkitSpeechRecognition);
+const speechUnavailable = window.isSecureContext
+  ? "Speech recognition is unavailable in this browser. Try current Google Chrome or type instead."
+  : "Microphone access needs localhost or HTTPS. Open ProofBefore at http://127.0.0.1:8000 on this computer.";
 const labels = {
   overview: "Overview", projects: "Projects", studio: "Interview Studio",
   evidence: "Evidence Board", coach: "Voice Coach", new: "New project",
@@ -168,7 +171,11 @@ const projectFields = [
 ];
 
 function speechDisclosure(id) {
-  return `<p class="muted" id="${id}">Browser speech recognition may require internet access and may send audio to your browser provider’s speech service. ProofBefore stores transcripts only. ${Recognition ? "" : "Speech recognition is unavailable here. You can type instead."}</p>`;
+  return `<p class="muted" id="${id}">Browser speech recognition may require internet access and may send audio to your browser provider’s speech service. ProofBefore stores transcripts only. ${Recognition ? "" : speechUnavailable}</p>
+    <div id="local-speech" hidden>
+      ${button("Download offline speech", 'id="install-speech"')}
+      <small id="local-speech-status" role="status"></small>
+    </div>`;
 }
 
 function consent(id, text) {
@@ -210,7 +217,7 @@ function studio() {
       <div class="field"><label for="transcript">Editable transcript</label>
         <textarea id="transcript" name="transcript" rows="10" maxlength="30000" required
           aria-describedby="transcript-help" placeholder="Founder: Tell me about the last time…&#10;Customer: Last week I…">${esc(draft.transcript)}</textarea>
-        <small id="transcript-help">Switch speakers between turns. For manual entry, start turns with Founder: or Customer:.</small>
+        <small id="transcript-help">Live words appear here as the browser recognizes them. Switch speakers between turns. For manual entry, start turns with Founder: or Customer:.</small>
       </div>
       <div class="actions"><button type="submit" class="button primary" id="save-interview">Save and analyse</button></div>
     </form><div class="stack">
@@ -287,6 +294,7 @@ function voiceCoach() {
           ${button("Dictate question", `data-dictate="coach-question" data-consent="coach-consent" ${Recognition ? "" : "disabled"}`)}
           ${button("Replay answer", `id="replay" ${lastSpoken && window.speechSynthesis ? "" : "disabled"}`)}
           ${button("Stop speaking", `id="stop-speaking" ${window.speechSynthesis ? "" : "disabled"}`)}</div>
+        <p id="playback-status" role="status" class="muted"></p>
       </form></section><aside class="card stack"><h2>Questions to try</h2>
         ${coachPrompts.map((question, index) => button(question, `data-question="${index}"`)).join("")}
       </aside></div>`;
@@ -302,7 +310,7 @@ async function render() {
   captureCleanup?.();
   captureCleanup = null;
   stopRecognition();
-  window.speechSynthesis?.cancel();
+  stopSpeaking();
   const { page, id } = route();
   $("#breadcrumb").textContent = labels[page];
   document.querySelectorAll("nav a").forEach(anchor => {
@@ -326,6 +334,7 @@ async function render() {
       view.innerHTML = pages[page]();
     }
     if (page === "studio" && data) bindCapture(pid);
+    bindLocalSpeech();
   } catch (error) {
     if (version !== routeVersion) return;
     view.replaceChildren();
@@ -339,56 +348,276 @@ function formatTime(seconds) {
   return [Math.floor(seconds / 60), seconds % 60].map(part => String(part).padStart(2, "0")).join(":");
 }
 
-function stopRecognition() {
-  if (recognition) {
-    const current = recognition;
-    recognition = null;
-    current.abort();
+const speechLanguage = /^en(?:-|$)/i.test(navigator.language) ? navigator.language : "en-US";
+const localSpeechOptions = { langs: ["en-US"], processLocally: true };
+let localSpeechReady = false;
+
+async function bindLocalSpeech() {
+  const panel = $("#local-speech");
+  if (!panel || !Recognition?.available || !Recognition.install) return;
+  const status = $("#local-speech-status", panel);
+  const install = $("#install-speech", panel);
+  let availability;
+  try { availability = await Recognition.available(localSpeechOptions); } catch { return; }
+  if (!panel.isConnected) return;
+  localSpeechReady = availability === "available";
+  if (!["available", "downloadable", "downloading"].includes(availability)) return;
+  panel.hidden = false;
+  if (localSpeechReady) {
+    install.remove();
+    status.textContent = "Offline speech recognition is ready on this device.";
+    return;
   }
+  status.textContent = "Optional one-time browser download for speech recognition on this device.";
+  install.addEventListener("click", async () => {
+    install.disabled = true;
+    status.textContent = "Downloading the browser’s speech language pack…";
+    const slow = setTimeout(() => {
+      status.textContent = "The browser is still preparing offline speech. You can use regular dictation in the meantime.";
+    }, 15000);
+    try {
+      localSpeechReady = await Recognition.install(localSpeechOptions);
+    } catch {
+      localSpeechReady = false;
+    }
+    clearTimeout(slow);
+    if (localSpeechReady) install.remove();
+    install.disabled = false;
+    status.textContent = localSpeechReady ? "Offline speech recognition is ready on this device."
+      : "The browser could not download its speech language pack. Try again when online.";
+  });
+}
+const speechErrors = {
+  "not-allowed": "Microphone access was denied. Allow Microphone for this site in your browser and allow desktop apps to use it in Windows Settings.",
+  "service-not-allowed": "This browser blocked its speech recognition service. Try an up-to-date Google Chrome window.",
+  "audio-capture": "No microphone audio was available. Check your input device in Windows Sound settings and your browser.",
+  "network": "The browser could not reach its speech recognition service. Check your internet connection and try again in Google Chrome.",
+  "no-speech": "No speech was recognized. Check your selected microphone and microphone level, then start again.",
+  "language-not-supported": "The browser’s speech service does not support the configured language.",
+  "aborted": "The browser ended microphone capture. Start again to continue.",
+};
+
+function beginRecognition({ continuous = false, onAttempt, onStatus, onAudio, onResult, onDone }) {
+  let current;
+  let deadline;
+  let restart;
+  let ending = "";
+  let heard = false;
+  const session = {
+    abort(message = "") { finish(message, false); },
+    stop() { stopAttempt("stop"); },
+    switchSpeaker() { stopAttempt("switch"); },
+  };
+
+  function finish(message, keepPreview = true) {
+    if (recognition !== session) return;
+    recognition = null;
+    clearTimeout(deadline);
+    clearTimeout(restart);
+    const speech = current;
+    current = null;
+    try { speech?.abort(); } catch { /* The browser already ended the request. */ }
+    onDone(message, keepPreview);
+  }
+
+  function waitForEvent(message, milliseconds) {
+    clearTimeout(deadline);
+    deadline = setTimeout(() => finish(message), milliseconds);
+  }
+
+  function stopAttempt(reason) {
+    const alreadyEnding = Boolean(ending);
+    ending = reason;
+    if (!current) {
+      if (reason === "stop") finish("");
+      return;
+    }
+    onStatus(reason === "switch" ? "Switching speaker…" : "Finishing transcription…");
+    waitForEvent("The speech service stopped responding. Review the text before continuing.", 3500);
+    if (!alreadyEnding) {
+      try { current.stop(); } catch { finish(""); }
+    }
+  }
+
+  function listen() {
+    ending = "";
+    heard = false;
+    onAttempt?.();
+    try {
+      const speech = new Recognition();
+      current = speech;
+      speech.lang = localSpeechReady ? localSpeechOptions.langs[0] : speechLanguage;
+      if (localSpeechReady) speech.processLocally = true;
+      speech.continuous = continuous;
+      speech.interimResults = true;
+      const active = () => recognition === session && current === speech;
+      speech.onstart = () => {
+        if (!active() || ending) return;
+        onStatus("Microphone connected. Waiting for speech…");
+        waitForEvent(speechErrors["no-speech"], 25000);
+      };
+      speech.onaudiostart = () => {
+        if (!active() || ending) return;
+        onAudio?.();
+        onStatus("Listening…");
+      };
+      speech.onspeechstart = () => {
+        if (!active() || ending) return;
+        onAudio?.();
+        onStatus("Speech detected. Transcribing…");
+        waitForEvent("The microphone heard speech, but the browser returned no text. Check your connection and try Google Chrome.", 18000);
+      };
+      speech.onresult = event => {
+        if (!active()) return;
+        const final = [];
+        const preview = [];
+        for (let i = 0; i < event.results.length; i++) {
+          const item = event.results[i];
+          const text = item[0]?.transcript.trim();
+          if (!text) continue;
+          if (!item.isFinal) preview.push({ index: i, text });
+          else if (i >= event.resultIndex) final.push({ index: i, text });
+        }
+        if (final.length || preview.length) {
+          heard = true;
+          onAudio?.();
+          if (!ending) {
+            clearTimeout(deadline);
+            onStatus("Listening…");
+          }
+        }
+        onResult(final, preview);
+      };
+      speech.onerror = event => {
+        if (!active()) return;
+        if (ending && ["aborted", "no-speech"].includes(event.error)) return;
+        finish(speechErrors[event.error] || `Browser speech recognition failed (${event.error}). Try again or type instead.`);
+      };
+      speech.onend = () => {
+        if (!active()) return;
+        current = null;
+        clearTimeout(deadline);
+        if (ending === "switch" || (continuous && heard && !ending)) {
+          // Drop the old result indexes before the browser opens its next session.
+          onResult([], [], true);
+          onStatus("Reconnecting microphone…");
+          restart = setTimeout(listen, 300);
+        } else {
+          finish(ending || heard ? "" : speechErrors["no-speech"]);
+        }
+      };
+      onStatus("Waiting for microphone permission…");
+      waitForEvent("The browser did not open the microphone. Check the site’s microphone permission and your Windows microphone settings.", 20000);
+      speech.start();
+    } catch (error) {
+      finish(error.name === "NotAllowedError" ? speechErrors["not-allowed"] :
+        "Browser speech recognition could not start. Check the microphone permission and try again.");
+    }
+  }
+
+  recognition = session;
+  listen();
+}
+
+function stopRecognition(message) {
+  recognition?.abort(message);
+}
+
+// Keep provisional browser results in the input itself. Replace them as the
+// browser refines its result, while preserving any edits the user has made.
+function speechText(input, format, onChange) {
+  let committed = input.value;
+  let displayed = input.value;
+  let provisionalIndex;
+  let editedThrough = -1;
+
+  function acceptEdits() {
+    if (input.value === displayed) return;
+    committed = input.value;
+    editedThrough = provisionalIndex ?? editedThrough;
+  }
+
+  function display(text) {
+    if (input.value === text) return;
+    const atEnd = input.selectionStart === input.value.length && input.selectionEnd === input.value.length;
+    const selection = [input.selectionStart, input.selectionEnd, input.selectionDirection];
+    input.value = text;
+    if (!atEnd) input.setSelectionRange(...selection);
+    else {
+      input.setSelectionRange(text.length, text.length);
+      input.scrollTop = input.scrollHeight;
+    }
+    onChange();
+  }
+
+  function append(base, segments) {
+    return segments.reduce((text, segment) => format(text, segment.text).slice(0, input.maxLength), base);
+  }
+
+  function settle(keepPreview) {
+    acceptEdits();
+    if (keepPreview && displayed === input.value) committed = displayed;
+    displayed = committed;
+    provisionalIndex = undefined;
+    editedThrough = -1;
+    display(committed);
+  }
+
+  return {
+    update(final, preview, restart) {
+      if (restart) return settle(true);
+      acceptEdits();
+      committed = append(committed, final.filter(item => item.index > editedThrough));
+      const pending = preview.filter(item => item.index > editedThrough);
+      provisionalIndex = pending.at(-1)?.index;
+      displayed = append(committed, pending);
+      display(displayed);
+    },
+    settle,
+  };
 }
 
 function dictate(control) {
   const status = $("#dictation-status");
   const input = document.getElementById(control.dataset.dictate);
-  if (!Recognition || !document.getElementById(control.dataset.consent).checked) {
+  if (!document.getElementById(control.dataset.consent).checked) {
     status.textContent = "Enable microphone consent before dictating.";
     return;
   }
-  if (recognition) {
-    stopRecognition();
-    status.textContent = "Dictation stopped.";
+  if (spokenUtterance || performance.now() < microphoneResumeAt) {
+    status.textContent = "Wait for the spoken answer to finish before dictating.";
     return;
   }
-  window.speechSynthesis?.cancel();
-  const speech = new Recognition();
-  recognition = speech;
-  speech.lang = "en";
+  if (recognition) {
+    if (control.getAttribute("aria-pressed") === "true") {
+      control.disabled = true;
+      recognition.stop();
+      return;
+    }
+    stopRecognition();
+  }
+  if (!Recognition) {
+    status.textContent = speechUnavailable;
+    return;
+  }
   const label = control.textContent;
-  function reset() {
-    control.textContent = label;
-    if (recognition === speech) recognition = null;
-  }
-  speech.onstart = () => { if (recognition === speech) status.textContent = "Listening…"; };
-  speech.onresult = event => {
-    if (recognition !== speech) return;
-    input.value = [input.value, event.results[0][0].transcript.trim()].filter(Boolean).join(" ").slice(0, input.maxLength);
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    status.textContent = "Dictation added. Review the text before submitting.";
-  };
-  speech.onerror = event => {
-    if (recognition === speech) status.textContent = `Microphone unavailable (${event.error}). You can type instead.`;
-  };
-  speech.onend = () => {
-    if (status.textContent === "Listening…") status.textContent = "Dictation ended.";
-    reset();
-  };
-  try {
-    control.textContent = "Stop dictation";
-    speech.start();
-  } catch {
-    status.textContent = "Microphone could not start. You can type instead.";
-    reset();
-  }
+  const words = speechText(input, (base, text) => [base, text].filter(Boolean).join(" "),
+    () => input.dispatchEvent(new Event("input", { bubbles: true })));
+  const initialValue = input.value;
+  control.textContent = "Stop dictation";
+  control.setAttribute("aria-pressed", "true");
+  beginRecognition({
+    onStatus: message => { status.textContent = message; },
+    onResult: words.update,
+    onDone(message, keepPreview) {
+      words.settle(keepPreview);
+      control.textContent = label;
+      control.setAttribute("aria-pressed", "false");
+      control.disabled = false;
+      status.textContent = message || (input.value !== initialValue ?
+        "Dictation added. Review the text before submitting." : "Dictation stopped.");
+    },
+  });
 }
 
 function bindCapture(pid) {
@@ -400,11 +629,10 @@ function bindCapture(pid) {
   const status = $("#capture-status");
   const timer = $("#timer");
   const save = $("#save-interview");
-  let interval = null;
+  const consent = $("#capture-consent");
+  let interval;
   let started = 0;
   let elapsedBefore = draft.elapsed;
-  let speech = null;
-  let stopping = false;
   let recognitionSpeaker = draft.speaker;
 
   function persist() {
@@ -414,124 +642,130 @@ function bindCapture(pid) {
     timer.value = formatTime(draft.elapsed);
   }
 
+  function startTimer() {
+    if (started) return;
+    started = Date.now();
+    interval = setInterval(persist, 250);
+  }
+
+  const reviewed = "Capture stopped. Review and correct the transcript before saving.";
+  const words = () => speechText(transcript, (base, text) => {
+    const newline = base && !base.endsWith("\n") ? "\n" : "";
+    return `${base}${newline}${recognitionSpeaker}: ${text}`;
+  }, persist);
+
   function finished(message) {
     persist();
-    window.clearInterval(interval);
+    clearInterval(interval);
     started = 0;
     elapsedBefore = draft.elapsed;
-    stopping = false;
     start.disabled = false;
     stop.disabled = true;
     save.disabled = false;
-    status.textContent = message;
-  }
-
-  function listen() {
-    recognitionSpeaker = draft.speaker;
-    const current = new Recognition();
-    speech = current;
-    recognition = current;
-    current.continuous = true;
-    current.interimResults = true;
-    current.lang = "en";
-    current.onstart = () => {
-      if (recognition === current && !stopping) status.textContent = `Listening · ${recognitionSpeaker}`;
-    };
-    current.onresult = event => {
-      if (recognition !== current) return;
-      const temporary = [];
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const text = event.results[i][0].transcript.trim();
-        if (text && event.results[i].isFinal) {
-          const prefix = transcript.value && !transcript.value.endsWith("\n") ? "\n" : "";
-          transcript.value = (transcript.value + prefix + `${recognitionSpeaker}: ${text}`).slice(0, transcript.maxLength);
-        } else if (text) temporary.push(text);
-      }
-      persist();
-      if (!stopping) status.textContent = temporary.length
-        ? `Listening · ${recognitionSpeaker} · ${temporary.join(" ")}`
-        : `Listening · ${recognitionSpeaker}`;
-    };
-    current.onerror = event => {
-      if (recognition !== current) return;
-      recognition = null;
-      speech = null;
-      if (event.error === "no-speech" && !stopping && started) {
-        listen();
-        return;
-      }
-      finished(`Microphone paused (${event.error}). Review or type the transcript.`);
-    };
-    current.onend = () => {
-      if (recognition !== current) return;
-      recognition = null;
-      speech = null;
-      if (stopping) finished("Capture stopped. Review and correct the transcript before saving.");
-      else if (started) listen();
-    };
-    try {
-      current.start();
-    } catch {
-      recognition = null;
-      speech = null;
-      finished("Speech recognition could not start. You can type the transcript.");
-    }
+    status.textContent = message || reviewed;
   }
 
   start.addEventListener("click", () => {
-    if (!$("#capture-consent").checked) {
+    if (!consent.checked) {
       status.textContent = "Confirm participant consent before starting capture.";
       return;
     }
-    started = Date.now();
+    if (spokenUtterance || performance.now() < microphoneResumeAt) {
+      status.textContent = "Wait for the spoken answer to finish before starting capture.";
+      return;
+    }
     start.disabled = true;
     stop.disabled = false;
     save.disabled = true;
-    interval = window.setInterval(persist, 250);
-    status.textContent = Recognition ? "Requesting microphone access…" : "Timer running · manual transcription mode.";
-    if (Recognition) listen();
-  });
-  stop.addEventListener("click", () => {
-    if (!speech) {
-      finished("Capture stopped. Review and correct the transcript before saving.");
+    if (!Recognition) {
+      startTimer();
+      status.textContent = `Manual timer running. ${speechUnavailable}`;
       return;
     }
-    stopping = true;
-    stop.disabled = true;
-    status.textContent = "Finishing transcription…";
-    speech.stop();
+    recognitionSpeaker = draft.speaker;
+    const text = words();
+    beginRecognition({
+      continuous: true,
+      onAttempt: () => { recognitionSpeaker = draft.speaker; },
+      onAudio: startTimer,
+      onStatus: message => { status.textContent = `${message} · ${recognitionSpeaker}`; },
+      onResult: text.update,
+      onDone(message, keepPreview) {
+        text.settle(keepPreview);
+        finished(message);
+      },
+    });
   });
-  $("#capture-consent").addEventListener("change", event => {
-    if (!event.target.checked && started) {
-      stopRecognition();
-      speech = null;
-      finished("Consent withdrawn. Capture stopped.");
-    }
+  stop.addEventListener("click", () => {
+    if (!recognition) return finished(reviewed);
+    stop.disabled = true;
+    recognition.stop();
+  });
+  consent.addEventListener("change", () => {
+    if (consent.checked || !start.disabled) return;
+    const message = "Consent withdrawn. Capture stopped.";
+    if (recognition) stopRecognition(message);
+    else finished(message);
   });
   view.querySelectorAll("[data-speaker]").forEach(control => control.addEventListener("click", () => {
     if (draft.speaker === control.dataset.speaker) return;
     draft.speaker = control.dataset.speaker;
     view.querySelectorAll("[data-speaker]").forEach(item => item.setAttribute("aria-pressed", String(item === control)));
-    if (speech && !stopping) {
-      status.textContent = `Switching to ${draft.speaker}…`;
-      speech.stop();
-    }
+    if (!stop.disabled) recognition?.switchSpeaker();
   }));
   title.addEventListener("input", persist);
   transcript.addEventListener("input", persist);
   captureCleanup = () => {
+    stopRecognition();
     persist();
-    window.clearInterval(interval);
+    clearInterval(interval);
   };
 }
 
+let spokenUtterance;
+let playbackDeadline;
+let microphoneResumeAt = 0;
+
+function stopSpeaking(message = "") {
+  clearTimeout(playbackDeadline);
+  // The output device can still play buffered audio after synthesis stops.
+  if (spokenUtterance) microphoneResumeAt = performance.now() + 500;
+  spokenUtterance = null;
+  window.speechSynthesis?.cancel();
+  const status = $("#playback-status");
+  if (status) status.textContent = message;
+}
+
 function speak(text) {
-  if (!window.speechSynthesis || !text) return;
+  const status = $("#playback-status");
+  if (!window.speechSynthesis || !text || !status) return;
   stopRecognition();
-  window.speechSynthesis.cancel();
+  stopSpeaking();
+  const dictationStatus = $("#dictation-status");
+  if (dictationStatus) dictationStatus.textContent = "";
   const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = "en";
-  window.speechSynthesis.speak(utterance);
+  spokenUtterance = utterance;
+  utterance.lang = speechLanguage;
+  const failed = "Audio playback did not start. Click Replay answer and check that your browser has an English voice and an audio output.";
+  status.textContent = "Starting spoken answer…";
+  playbackDeadline = setTimeout(() => stopSpeaking(failed), 6000);
+  utterance.onstart = () => {
+    if (spokenUtterance !== utterance) return;
+    clearTimeout(playbackDeadline);
+    status.textContent = "Reading answer aloud…";
+  };
+  utterance.onend = () => {
+    if (spokenUtterance === utterance) stopSpeaking("Finished reading the answer.");
+  };
+  utterance.onerror = () => {
+    if (spokenUtterance === utterance) stopSpeaking(failed);
+  };
+  try {
+    if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+    window.speechSynthesis.speak(utterance);
+  } catch {
+    stopSpeaking(failed);
+  }
 }
 
 view.addEventListener("input", event => {
@@ -542,8 +776,7 @@ view.addEventListener("input", event => {
 
 view.addEventListener("change", event => {
   if (["onboarding-consent", "coach-consent"].includes(event.target.id) && !event.target.checked && recognition) {
-    stopRecognition();
-    $("#dictation-status").textContent = "Consent withdrawn. Dictation stopped.";
+    stopRecognition("Consent withdrawn. Dictation stopped.");
   }
 });
 
@@ -553,7 +786,7 @@ view.addEventListener("click", event => {
   const pid = active;
   if (control.dataset.dictate) dictate(control);
   if (control.id === "replay") speak(lastSpoken);
-  if (control.id === "stop-speaking") window.speechSynthesis?.cancel();
+  if (control.id === "stop-speaking") stopSpeaking("Playback stopped.");
   if (control.dataset.question !== undefined) {
     $("#coach-question").value = coachPrompts[control.dataset.question];
     $("#coach-question").focus();
@@ -651,6 +884,10 @@ picker.addEventListener("change", async () => {
 });
 
 window.addEventListener("hashchange", render);
+window.addEventListener("pagehide", () => {
+  stopRecognition();
+  stopSpeaking();
+});
 refreshProjects(Number(localStorage.getItem("proofbefore-project")))
   .then(render)
   .catch(error => {

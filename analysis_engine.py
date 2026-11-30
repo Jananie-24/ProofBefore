@@ -12,12 +12,18 @@ CATEGORIES = {
     "authority": ("Purchasing authority", "Who approved the last purchase like this, and what was the process?"),
 }
 
+DURATION = r"(?:\d+(?:\.\d+)?|half an?|an?|one|two|three|four|five|six|seven|eight|nine|ten|fifteen|twenty|thirty|forty|forty[- ]five|sixty)"
+TIME_SPAN = rf"\b{DURATION}\s*(?:-\s*)?(?:hours?|minutes?|hrs?|mins?)\b"
+WAIT_TIME = rf"\b(?:waited|had to wait|was waiting)\b[^.!?;]{{0,60}}?{TIME_SPAN}|\bspent\s+{TIME_SPAN}\s+waiting\b"
+MISSED_CLASS = r"\bmissed\s+(?:(?:my|a|the|first|morning|\d+|one|two|three|several)\s+){0,3}(?:class(?:es)?|lecture(?:s)?|lab(?:s)?)\b"
+TRAVEL_DELAY = rf"\b(?:bus|shuttle|train|ride)\b[^.!?;]{{0,30}}\b(?:was (?:{TIME_SPAN}\s+)?late|never (?:came|arrived)|didn.t (?:come|arrive|show up))\b"
+
 EVIDENCE = {
-    "problem": (r"\b(?:happened|ran into|experienced|missed|was late|got stranded|had this problem)\b",
+    "problem": (rf"\b(?:happened|ran into|experienced|missed|was late|got stranded|had this problem)\b|{WAIT_TIME}|{TRAVEL_DELAY}",
                 r"\b(?:never (?:happened|had this problem|missed)|hasn.t happened|didn.t have this problem)\b"),
     "frequency": (r"\b(?:every (?:day|week|month)|daily|weekly|(?:\d+|once|twice|three|four|five|six) times?|twice|once)\b",
                   r"\b(?:only once|rarely happens|never happens)\b"),
-    "severity": (r"\b(?:missed (?:class|my|an?|work)|lost (?:\d+|an hour|half an hour)|was late|waited (?:for )?\d+|cost me)\b",
+    "severity": (rf"{WAIT_TIME}|{MISSED_CLASS}|\b(?:missed (?:my|an?|work)|lost (?:\d+|an hour|half an hour)|was late|cost me)\b",
                  r"\b(?:no impact|didn.t affect me|didn.t matter|no disruption)\b"),
     "alternatives": (r"\b(?:used|use|checked|check|switched to|relied on|called|texted|asked|booked|took)\b",
                      r"\b(?:never used|didn.t try anything|don.t use anything|had no workaround)\b"),
@@ -29,7 +35,7 @@ EVIDENCE = {
                   r"\b(?:couldn.t approve|didn.t have authority|wasn.t allowed to buy)\b"),
 }
 HYPOTHETICAL = r"\b(?:would|could imagine|might|if (?:you|i|we|it|there))\b"
-PAST_CONTEXT = r"\b(?:last|yesterday|ago|previously|paid|spent|bought|happened|waited|missed|used)\b"
+PAST_CONTEXT = r"\b(?:last|yesterday|ago|previously|paid|spent|bought|happened|waited|had to wait|was waiting|missed|used)\b"
 LEADING = r"(?:\b(?:don.t you (?:think|agree)|wouldn.t you|isn.t it true|surely|you.d (?:love|agree)|you agree)\b|\bright\s*\?)"
 VAGUE = r"\b(?:sometimes|maybe|kind of|i guess|probably|pretty often|occasionally|sounds good|i think so)\b"
 NEGATIVE = r"\b(?:never|didn.t|don.t|wouldn.t|won.t|no impact|rarely|refused|not useful)\b"
@@ -79,6 +85,8 @@ def evidence_direction(category, value):
         return None
     if matches(negative, value):
         return "contradict"
+    if category == "problem" and matches(TRAVEL_DELAY, value) and not matches(r"\b(?:maybe|probably|might)\b", value):
+        return "support"
     if matches(r"\b(?:maybe|probably|might|never|didn.t|haven.t|don.t)\b", value):
         return None
     return "support" if matches(positive, value) else None
@@ -130,7 +138,9 @@ def analyse(transcript, assumptions):
             continue
         next_founder = following_questions[index]
         opened_followup = matches(FOLLOWUP, next_founder) and not matches(LEADING, next_founder) and not hypothetical_question(next_founder)
-        sentences = re.split(r"(?<=[.!?])\s+", value)
+        # Keep contrasting facts separate so a negative clause about one
+        # topic does not erase a concrete account in the other clause.
+        sentences = re.split(r"(?<=[.!?;])\s+|,\s+(?:but|yet)\s+|\s+(?:but|yet)\s+(?=I\b|it\b|they\b)", value, flags=re.I)
         if hypothetical_question(previous_question):
             sentences = [sentence for sentence in sentences if matches(PAST_CONTEXT, sentence)]
         signals = [(sentence, {key: direction for key in EVIDENCE
@@ -202,40 +212,120 @@ def board(assumptions, interviews):
                 statuses=dict(Counter(card["status"] for card in cards)))
 
 
+COACH_TOPICS = {
+    "problem": ("what happened", "Can you walk me through one specific time this happened?"),
+    "frequency": ("how often it happens", "How many times did this happen last week?"),
+    "severity": ("how it affected them", "What did that incident cost you in time, money, or missed commitments?"),
+    "alternatives": ("what they tried instead", "What did you try when it happened?"),
+    "behaviour": ("what they did", "What did you do when it happened?"),
+    "payment": ("whether they paid", "When did you last pay to solve this, and how much?"),
+    "authority": ("who made the purchase decision", "Who approved the last purchase like this?"),
+}
+
+
+def topic_states(assumptions, result):
+    states = {key: set() for key in COACH_TOPICS if any(a["category"] == key for a in assumptions)}
+    for assumption in assumptions:
+        states[assumption["category"]].update(item["direction"] for item in result["evidence"][assumption["id"]])
+    return states
+
+
+def short_unique_excerpts(items):
+    excerpts = {}
+    for item in items:
+        text = item["excerpt"].strip()
+        if 0 < len(text) <= 130:
+            key = re.sub(r"[^\w]+", " ", text.casefold()).strip()
+            excerpts.setdefault(key, text)
+    return list(excerpts.values())
+
+
+def coach_followup(assumptions, result):
+    states = topic_states(assumptions, result)
+    supported = [key for key, directions in states.items() if directions == {"support"}]
+    mixed = [key for key, directions in states.items() if len(directions) > 1]
+    contradicted = [key for key, directions in states.items() if directions == {"contradict"}]
+    gaps = [key for key, directions in states.items() if not directions]
+    excerpts = [item["excerpt"] for assumption in assumptions
+                if assumption["category"] in {"problem", "severity"}
+                for item in result["evidence"][assumption["id"]] if item["direction"] == "support"]
+    details = []
+    if any(matches(WAIT_TIME, text) for text in excerpts):
+        details.append("a specific wait time")
+    if any(matches(MISSED_CLASS, text) for text in excerpts):
+        details.append("missing class")
+    sentences = []
+    if details:
+        sentences.append(f'The customer described {" and ".join(details)} in their own account.')
+    elif supported:
+        topics = list(dict.fromkeys(COACH_TOPICS[key][0] for key in supported))
+        sentences.append(f'The customer gave concrete details about {" and ".join(topics[:2])}.')
+    if contradicted:
+        sentences.append(f'There’s counterevidence about {COACH_TOPICS[contradicted[0]][0]}.')
+    if mixed:
+        topic = COACH_TOPICS[mixed[0]][0]
+        question = ("What was different on the day it affected you?"
+                    if mixed[0] == "severity" else "What was different between those situations?")
+        sentences.append(f'The accounts differ on {topic}. Ask: {question}')
+        return " ".join(sentences)
+
+    if gaps:
+        # A workaround and the action taken overlap. Ask about one at a time.
+        gap = gaps[0]
+        if gap == "behaviour" and "alternatives" in supported and len(gaps) > 1:
+            gap = gaps[1]
+        topic, question = COACH_TOPICS[gap]
+        sentences.append(f'One thing is still unclear: {topic}. Ask: {question}')
+    elif not states:
+        sentences.append("Add an assumption to get a focused follow-up.")
+    else:
+        sentences.append("For a comparison, ask: What was different the next time this came up?")
+    return " ".join(sentences)
+
+
 def coach(question, assumptions, interviews, selected):
-    dashboard = board(assumptions, interviews)
-    cards = dashboard["cards"]
     if matches(r"\b(?:changed|compare|difference|first and second)\b", question):
         if len(interviews) < 2:
             return "Save two interviews before comparing how evidence coverage changed."
         first = board(assumptions, interviews[:1])
         second = board(assumptions, interviews[:2])
-        changed = [f'{CATEGORIES[new["category"]][0]} moved from {old["status"].lower()} to {new["status"].lower()}.'
-                   for old, new in zip(first["cards"], second["cards"]) if old["status"] != new["status"]]
+        changed = list(dict.fromkeys(CATEGORIES[new["category"]][0].lower()
+                   for old, new in zip(first["cards"], second["cards"]) if old["status"] != new["status"]))
         return (f'From “{interviews[0]["title"]}” to “{interviews[1]["title"]}”, cumulative coverage went from '
-                f'{first["covered"]} to {second["covered"]} of {len(cards)} assumptions. '
-                + (" ".join(changed) or "The evidence statuses stayed the same."))
+                f'{first["covered"]} to {second["covered"]} of {len(assumptions)} assumptions. '
+                + (f'Topics that changed include {" and ".join(changed[:2])}.' if changed
+                   else "The evidence statuses stayed the same."))
     if matches(r"\b(?:pay|paid|purchase|spending|willingness)\b", question):
-        payment = [item for card in cards if card["category"] == "payment" for item in card["excerpts"]
-                   if not selected or item["interview_id"] == selected["id"]]
+        payment = [item for card in board(assumptions, [selected] if selected else interviews)["cards"]
+                   if card["category"] == "payment" for item in card["excerpts"]]
+        paid = [item for item in payment if item["direction"] == "support"]
+        unpaid = [item for item in payment if item["direction"] == "contradict"]
         if not payment:
-            return "There is insufficient evidence of actual payment in this scope. Ask when they last paid and how much."
-        return " ".join(f'“{item["excerpt"]}” ({item["title"]}, {item["direction"]}).' for item in payment[:4])
+            return "There is insufficient evidence of actual payment. Ask: When did you last pay to solve this, and how much?"
+        if paid and unpaid:
+            return "Payment evidence is mixed. The interviews include both past spending and reports of nonpayment. Ask: What made it worth paying in that case?"
+        if unpaid:
+            return "The customer reported no past payment or declined to pay. Ask: How did you handle it without paying?"
+        sample = short_unique_excerpts(paid)
+        example = f' One example was: “{sample[0]}”' if sample else ""
+        return f'There is evidence of past spending.{example} Ask: What made it worth paying?'
     if matches(r"\b(?:leading|miss(?:ed)?|next|follow.up)\b", question):
         if not selected:
             return "Save an interview to review leading questions and follow-ups."
-        findings = analyse(selected["transcript"], assumptions)["findings"]
-        wanted = ["Leading question"] if matches(r"\bleading\b", question) else [
-            "Missed follow-up opportunity", "Insufficient evidence"]
-        results = [item for item in findings if item["category"] in wanted]
-        if not results:
-            return f'In “{selected["title"]}”, the rules did not flag a matching finding.'
-        return f'In “{selected["title"]}”: ' + " ".join(
-            (f'“{item["excerpt"]}” — ' if item["excerpt"] else "")
-            + f'{item["explanation"]} Try asking: {item["followup"]}' for item in results[:3])
+        result = analyse(selected["transcript"], assumptions)
+        if matches(r"\bleading\b", question):
+            leading = [item for item in result["findings"] if item["category"] == "Leading question"]
+            if not leading:
+                return "I didn’t spot a leading question in this interview."
+            sample = short_unique_excerpts(leading)
+            example = f' One example is: “{sample[0]}”' if sample else ""
+            return f'I spotted wording that invited agreement.{example} Try asking: {leading[0]["followup"]}'
+        return coach_followup(assumptions, result)
     if matches(r"\b(?:untested|validate[ds]?|coverage|assumptions|insufficient)\b", question):
-        gaps = [card["statement"] for card in cards if not card["interview_count"]]
+        dashboard = board(assumptions, interviews)
+        gaps = list(dict.fromkeys(COACH_TOPICS[card["category"]][0]
+                                 for card in dashboard["cards"] if not card["interview_count"]))
         return (f'{dashboard["covered"]} of {dashboard["total"]} assumptions have relevant evidence. '
-                "Coverage measures evidence gathered. "
-                + ("Still lacking evidence: " + " ".join(gaps[:5]) if gaps else "Review each status for support and counterevidence."))
+                + (f'Start by checking {" and ".join(gaps[:2])}.' if gaps
+                   else "Review each status for support and counterevidence."))
     return "I can review missed follow-ups, leading questions, actual payments, untested assumptions, and changes between the first two interviews."
