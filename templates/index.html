@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="ProofBefore is a voice-first workspace for customer discovery evidence.">
+  <title>ProofBefore | Customer discovery</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  <script defer src="{{ url_for('static', filename='app.js') }}"></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <aside class="sidebar">
+    <a class="brand" href="#overview"><span class="brand-icon" aria-hidden="true">∿</span>ProofBefore<span class="brand-dot">.</span></a>
+    <nav aria-label="Workspace">
+      <a href="#overview" data-view="overview"><span aria-hidden="true">◈</span>Overview</a>
+      <a href="#projects" data-view="projects"><span aria-hidden="true">▤</span>Projects</a>
+      <a href="#studio" data-view="studio"><span aria-hidden="true">◎</span>Interview Studio</a>
+      <a href="#evidence" data-view="evidence"><span aria-hidden="true">▥</span>Evidence Board</a>
+      <a href="#coach" data-view="coach"><span aria-hidden="true">◇</span>Voice Coach</a>
+    </nav>
+    <div class="sidebar-foot"><span>Local workspace</span><small>Rules-based analysis</small></div>
+  </aside>
+  <main id="main">
+    <header class="topbar">
+      <span class="breadcrumb" id="breadcrumb">Overview</span>
+      <div class="top-actions">
+        <label for="project-picker">Project</label>
+        <select id="project-picker" aria-label="Active project"></select>
+        <a class="button primary" href="#new">New project</a>
+      </div>
+    </header>
+    <div id="notice" role="status" aria-live="polite"></div>
+    <div id="view" class="content" aria-busy="true"><p>Loading workspace…</p></div>
+  </main>
+</body>
+</html>
